@@ -115,38 +115,23 @@ class OdeProblem(eqx.Module):
             When ``full_state=True`` -> shape (T, len(OBS_IDX)).
             When ``full_state=False`` -> shape (T, n_states).
         """
-        # solution = diffrax.diffeqsolve(
-        #     diffrax.ODETerm(self.rhs),
-        #     diffrax.Kvaerno5(),  # stiff solver; replace with Tsit5() for non-stiff systems
-        #     t0=ts[0],
-        #     t1=ts[-1],
-        #     dt0=ts[1] - ts[0],
-        #     y0=y0,
-        #     stepsize_controller=diffrax.PIDController(
-        #         rtol=self.rtol,
-        #         atol=self.atol,
-        #     ),
-        #     saveat=diffrax.SaveAt(ts=ts),
-        #     max_steps=self.max_steps,
-        # )
-        # ys = solution.ys  # shape: (T, n_states)
-        # return ys                   # (T, n_states)
 
         solution = diffrax.diffeqsolve(
             diffrax.ODETerm(self.rhs),
-            diffrax.Kvaerno5(),
+            diffrax.Tsit5(),
             t0=ts[0],
             t1=ts[-1],
-            dt0=1.0,
+            dt0=0.01, # Important change to Julias code (ts[1]- ts[0]) -> could become very larg with low len(ts)
             y0=y0,
             stepsize_controller=diffrax.PIDController(
                 rtol=self.rtol,
                 atol=self.atol,
             ),
             saveat=diffrax.SaveAt(ts=ts),
-            max_steps=300_000,
+            max_steps=100_000,
             throw=False
         )
         ok = solution.result == diffrax.RESULTS.successful
         ys = jnp.where(ok,solution.ys, 0.0)  # shape: (T, n_states)
+        
         return ys, ok                  # (T, n_states)

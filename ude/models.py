@@ -76,10 +76,8 @@ class NDE(eqx.Module):
 
 
 # ===========================================================================
-# ODEs The Construction of a community model of S. elongatus, 
-#   U. maydis and  (S. cerevisiae)
+# ODEs The construction of a coculture model of S. elongatus and  U. maydis
 # ===========================================================================
-
 class Coculture_Final_Model (eqx.Module):
     
     """
@@ -119,11 +117,13 @@ class Coculture_Final_Model (eqx.Module):
 
     def __call__(self, t: float, variables: Array, args) -> Array:
         
+        variables = jnp.maximum(variables, 0)
+        
         # parameters and variables:
         # ----------------------------------------------------
-        Se,Um,Suc,N,P1,Met1,Met2, = variables
-        u_max_Se, k_L_Se, e_Se,  k_N_Se, Y_Se_N, k_death_Se, alpha_Suc_Se, k_Met1_Se, Y_Se_Met1, beta_Met2_Se = self.parameters_Se
-        u_max_Um,k_Suc_Um, Y_Um_Suc, k_N_Um,Y_Um_N, k_death_Um, e_Um, beta_Met1_Um, K_I_Met1_Um, K_I_Met2_Um = self.parameters_Um
+        Se,Um,Suc,N,Met1,Met2,Met3,Met4,P1 = variables
+        u_max_Se, k_L_Se, e_Se,  k_N_Se, Y_Se_N, k_death_Se, alpha_Suc_Se, k_Met1_Se, Y_Se_Met1, beta_Met2_Se, beta_Met4_Se = self.parameters_Se
+        u_max_Um,k_Suc_Um, Y_Um_Suc, k_N_Um,Y_Um_N, k_death_Um, e_Um, alpha_Met1_Um, K_I_Met1_Um, K_I_Met2_Um, beta_Met3_Um = self.parameters_Um
         L_0, e_medium, = self.parameters_abiotic
     
         # derived
@@ -133,30 +133,34 @@ class Coculture_Final_Model (eqx.Module):
         u_Se    = u_max_Se * (L / (k_L_Se + L)) * (N / (k_N_Se + N)) * (1 + (Met1 / (k_Met1_Se + Met1)))
         Met1_imp_Se = Se * u_Se * (Met1 / (k_Met1_Se + Met1)) / Y_Se_Met1
         Suc_exp_Se  = Se * alpha_Suc_Se * L
-        
+        Met2_exp_Se = Se * beta_Met2_Se * P1 
+        Met4_exp_Se = Se * beta_Met4_Se
+    
         # growth of Um
         u_Um    = u_max_Um * (Suc / (k_Suc_Um + Suc)) * (N / (k_N_Um + N)) * (K_I_Met2_Um / (K_I_Met2_Um + Met2))
         Suc_imp_Um = u_Um * Um * 1/Y_Um_Suc
-        Met1_exp_Um = Um * u_Um * beta_Met1_Um * (K_I_Met1_Um / (Met1 + K_I_Met1_Um))
+        Met1_exp_Um = Um * u_Um * alpha_Met1_Um * (K_I_Met1_Um / (Met1 + K_I_Met1_Um))
+        Met3_exp_Um = Um * beta_Met3_Um 
         
         # change of variables
         #---------------------------------------------------------
+        
         # microbes
         dSedt       = Se * (u_Se - k_death_Se)
         dUmdt       = Um * (u_Um - k_death_Um)
-
-        
-        # paramters, metabolites, etc. (ressources)
+        # metabolites, ressource (ressources)
         dSucdt      = Suc_exp_Se - Suc_imp_Um
         dNdt        = - u_Se * Se * 1/Y_Se_N - u_Um * Um * 1/Y_Um_N
-        dP1dt       = 0.0
         dMet1dt     = Met1_exp_Um - Met1_imp_Se
-        dMet2dt     = 0.0
+        dMet2dt     = Met2_exp_Se
+        dMet3dt     = Met3_exp_Um
+        dMet4dt     = Met4_exp_Se
+        dP1dt       = 0.0
+        
+        return jnp.array([dSedt,dUmdt,dSucdt,dNdt,dMet1dt,dMet2dt,dMet3dt,dMet4dt,dP1dt])
 
-        return jnp.array([dSedt,dUmdt,dSucdt,dNdt,dP1dt,dMet1dt,dMet2dt])
-    
-    
-class Coculture_no_Met1 (eqx.Module):
+
+class Coculture_Core (eqx.Module):
     
     """
         State Vector ( Components)
@@ -195,62 +199,47 @@ class Coculture_no_Met1 (eqx.Module):
 
     def __call__(self, t: float, variables: Array, args) -> Array:
         
+        variables = jnp.maximum(variables, 0)
+        
         # parameters and variables:
         # ----------------------------------------------------
-        Se,Um,Suc,N,P1,Met1,Met2, = variables
-        u_max_Se, k_L_Se, e_Se,  k_N_Se, Y_Se_N, k_death_Se, alpha_Suc_Se, k_Met1_Se, Y_Se_Met1, beta_Met2_Se = self.parameters_Se
-        u_max_Um,k_Suc_Um, Y_Um_Suc, k_N_Um,Y_Um_N, k_death_Um, e_Um, beta_Met1_Um, K_I_Met1_Um, K_I_Met2_Um = self.parameters_Um
+        Se,Um,Suc,N,Met1,Met2,Met3,Met4,P1 = variables
+        u_max_Se, k_L_Se, e_Se,  k_N_Se, Y_Se_N, k_death_Se, alpha_Suc_Se, k_Met1_Se, Y_Se_Met1, beta_Met2_Se, beta_Met4_Se = self.parameters_Se
+        u_max_Um,k_Suc_Um, Y_Um_Suc, k_N_Um,Y_Um_N, k_death_Um, e_Um, alpha_Met1_Um, K_I_Met1_Um, K_I_Met2_Um, beta_Met3_Um = self.parameters_Um
         L_0, e_medium, = self.parameters_abiotic
     
         # derived
         L = L_0 * jnp.exp(-Se*e_Se - Um*e_Um - e_medium)
         
         # growth of Se
-        u_Se    = u_max_Se * (L / (k_L_Se + L)) * (N / (k_N_Se + N)) # * (1 + (Met1 / (k_Met1_Se + Met1)))
-        #Met1_imp_Se = Se * u_Se * (Met1 / (k_Met1_Se + Met1)) / Y_Se_Met1
+        u_Se    = u_max_Se * (L / (k_L_Se + L)) * (N / (k_N_Se + N)) #* (1 + (Met1 / (k_Met1_Se + Met1)))
+        Met1_imp_Se = Se * u_Se * (Met1 / (k_Met1_Se + Met1)) / Y_Se_Met1
         Suc_exp_Se  = Se * alpha_Suc_Se * L
-        
+        #Met2_exp_Se = Se * beta_Met2_Se * P1 
+        #Met4_exp_Se = Se * beta_Met4_Se
+    
         # growth of Um
-        u_Um    = u_max_Um * (Suc / (k_Suc_Um + Suc)) * (N / (k_N_Um + N)) * (K_I_Met2_Um / (K_I_Met2_Um + Met2))
+        u_Um    = u_max_Um * (Suc / (k_Suc_Um + Suc)) * (N / (k_N_Um + N)) #* (K_I_Met2_Um / (K_I_Met2_Um + Met2))
         Suc_imp_Um = u_Um * Um * 1/Y_Um_Suc
-        #Met1_exp_Um = Um * u_Um * beta_Met1_Um * (K_I_Met1_Um / (Met1 + K_I_Met1_Um))
+        #Met1_exp_Um = Um * u_Um * alpha_Met1_Um * (K_I_Met1_Um / (Met1 + K_I_Met1_Um))
+        #Met3_exp_Um = Um * beta_Met3_Um 
         
         # change of variables
         #---------------------------------------------------------
+        
         # microbes
         dSedt       = Se * (u_Se - k_death_Se)
         dUmdt       = Um * (u_Um - k_death_Um)
-
-        
-        # paramters, metabolites, etc. (ressources)
+        # metabolites, ressource (ressources)
         dSucdt      = Suc_exp_Se - Suc_imp_Um
         dNdt        = - u_Se * Se * 1/Y_Se_N - u_Um * Um * 1/Y_Um_N
+        dMet1dt     = 0.0     # Met1_exp_Um - Met1_imp_Se
+        dMet2dt     = 0.0     # Met2_exp_Se
+        dMet3dt     = 0.0     # Met3_exp_Um
+        dMet4dt     = 0.0     # Met4_exp_Se
         dP1dt       = 0.0
-        dMet1dt     = 0.0 # Met1_exp_Um - Met1_imp_Se
-        dMet2dt     = 0.0
-
-        return jnp.array([dSedt,dUmdt,dSucdt,dNdt,dP1dt,dMet1dt,dMet2dt])
-
-
-# ===========================================================================
-# ODEcore — Mechanistic Skeleton (k5-term intentionally removed)
-# ===========================================================================
-
-class ODE_LV_core(eqx.Module):
-    """
-    For the start to play around different variants of Lodka Volterra were tried out
-    """
-
-    weights: Array
-
-    def __call__(self, t: float, variables: Array, args) -> Array:
-        Pray, Pred = variables
-        r1, r2, c2 = self.weights
-
-        dPraydt   = Pray*r1
-        dPreddt   = -Pred *r2+ Pred*Pray*c2
-
-        return jnp.array([dPraydt, dPreddt])
+        
+        return jnp.array([dSedt,dUmdt,dSucdt,dNdt,dMet1dt,dMet2dt,dMet3dt,dMet4dt,dP1dt])
 
 
 # ===========================================================================
@@ -268,18 +257,63 @@ class UDE_Coculture(eqx.Module):
     ode: eqx.Module
     nde: eqx.Module
     lambda_: float
+    data_scale: Array
 
     def __init__(
         self,
         ode: eqx.Module,
         nde: eqx.Module,
         lambda_: float = 1.0,
+        data_scale: Array = jnp.array(1.0),
     ) -> None:
         
         self.ode = ode
         self.nde = nde
         self.lambda_ = lambda_
+        self.data_scale = data_scale
 
+
+    # ------------------------------------------------------------------
+    # Forward pass
+    # ------------------------------------------------------------------
+
+    def __call__(self, t: float, y: Array, args) -> Array:
+        """Evaluate the UDE vector field at time ``t`` and state ``y``."""
+        
+        y = jnp.maximum(y, 0.0)
+        ode_out = self.ode(t, y, args)
+        nde_out = self.nde(t, y/self.data_scale, args) # normalization of y by data_scale(standard deviation)
+        
+        species_scale = jnp.ones_like(y)
+        species_scale = species_scale.at[0:2].set(y[0:2])
+        
+        return ode_out + self.lambda_ * species_scale * nde_out
+
+
+class UDE_Coculture_more_constrained(eqx.Module):
+    """
+    In general we compute our UDE as follows UDE = ODE + constraint(NDE)
+    However for the first two nodes or the species we comppute: ODE + s(t) * constraint(NDE)
+    s(t) is the species abundance at the timepoint. This makes sure that S. c. can't be produced 
+    if it was absent in the beginning.
+    
+    Only works with coculture model in this repo otherwise it might not make sense
+    """
+
+    ode: eqx.Module
+    nde: eqx.Module
+    lambda_: float
+
+    def __init__(
+        self,
+        ode: eqx.Module,
+        nde: eqx.Module, # Dimension: (input all, output 14)
+        lambda_: float = 1.0,
+    ) -> None:
+        
+        self.ode = ode 
+        self.nde = nde 
+        self.lambda_ = lambda_
 
     # ------------------------------------------------------------------
     # Forward pass
@@ -289,11 +323,23 @@ class UDE_Coculture(eqx.Module):
         """Evaluate the UDE vector field at time ``t`` and state ``y``."""
         ode_out = self.ode(t, y, args)
         nde_out = self.nde(t, y, args)
+        Se, Um, = y[0:2]
         
-        species_scale = jnp.ones_like(y)
-        species_scale = species_scale.at[0:2].set(y[0:2])
-        return ode_out + self.lambda_ * species_scale * nde_out
+        dSedt       = Se * (ode_out[0] + nde_out[0])
+        dUmdt       = Um * (ode_out[1] + nde_out[1])
+        
+        # metabolites, ressource (ressources)
+        dSucdt      = ode_out[2] + Se * nde_out[3] + Um * nde_out [4]
+        dNdt        = ode_out[2] + Se * nde_out[5] + Um * nde_out [6]
+        dMet1dt     = ode_out[2] + Se * nde_out[7] + Um * nde_out [8]
+        dMet2dt     = ode_out[2] + Se * nde_out[9] + Um * nde_out [10]
+        dMet3dt     = ode_out[2] + Se * nde_out[11] + Um * nde_out [12]
+        dMet4dt     = ode_out[2] + Se * nde_out[13] + Um * nde_out [14]
+        dP1dt       = ode_out[-1]
+
+        return jnp.array([dSedt,dUmdt,dSucdt,dNdt,dMet1dt,dMet2dt,dMet3dt,dMet4dt,dP1dt]) 
     
+# -----------------------------------------------------------------------    
 class NSM(eqx.Module):
     
     """

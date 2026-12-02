@@ -253,8 +253,8 @@ def train_model_regulated(
     *,
     steps_strategy: tuple[int, ...] = (500, 500),
     length_strategy: tuple[float, ...] = (0.5, 1.0),
-    learning_rate: float = 1e-3,
-    grad_clip: float = 10.0,
+    start_lr: float = 1e-3,
+    grad_clip: float = 1.0,
     print_every: int = 100,
     scale: Array = None,
     filter_spec = None,
@@ -267,11 +267,29 @@ def train_model_regulated(
     # if you want to change that add another parameter and filter with mask in adamw
     
     _, length_size, _ = data.shape
-
-    # ---- Optimizer: AdaBelief with optional gradient clipping -----------
+    
+    schedule_1 = optax.exponential_decay(
+        init_value= start_lr,
+        transition_steps=1200,
+        decay_rate = 0.3,
+        end_value=1e-4)
+    
+    schedule_2 = optax.constant_schedule(1e-4)
+    schedule_3 = optax.exponential_decay(
+        init_value= 1e-4,
+        transition_steps=1200,
+        decay_rate = 0.3,
+        end_value=1e-5)
+    
+    scheduler = optax.join_schedules(
+        schedules=[schedule_1, schedule_2, schedule_3],
+        boundaries=[1200, 3000],
+        )
+    
+    # optimizer of each strategy
     optim = optax.chain(
         optax.clip_by_global_norm(grad_clip),
-        optax.adamw(learning_rate, weight_decay = lambda_L2), # was noch?
+        optax.adamw(scheduler, weight_decay = lambda_L2), # was noch?
     )
     
     # ---- Loss and gradient functions ---------------------------------
@@ -292,7 +310,7 @@ def train_model_regulated(
         y_pred, ok = jax.vmap(model, in_axes=(None, 0))(ti, y0_i)
         loss_ = jnp.mean(((yi-y_pred) / scale) ** 2, axis=(1,2))
         loss_ = jnp.where(ok & jnp.isfinite(loss_), loss_, fail_loss)
-        return jnp.mean(loss_)
+        return jnp.mean(loss_), loss_
 
 
     @eqx.filter_jit
@@ -310,16 +328,17 @@ def train_model_regulated(
             loss, grads = grad_loss(model, ti, yi, y0_i, scale)
         else:
             diff_model, static_model = eqx.partition(model, filter_spec)
-            loss, grads = grad_loss_fixed(diff_model,static_model, ti, yi, y0_i, scale)
+            (loss, loss_per_trajectory), grads = grad_loss_fixed(diff_model,static_model, ti, yi, y0_i, scale)
             parameters = eqx.filter(diff_model, eqx.is_inexact_array)
         updates, new_opt_state = optim.update(grads, opt_state, parameters)
         new_model = eqx.apply_updates(model, updates)
-        return loss, new_model, new_opt_state
+        return loss, new_model, new_opt_state, loss_per_trajectory
 
     # ---- Phase loop -----------------------------------------------------
     for phase_idx, (steps, length) in enumerate(
         zip(steps_strategy, length_strategy, strict=True)
-    ):  
+    ): 
+         
         if filter_spec is None:
             opt_state = optim.init(eqx.filter(problem, eqx.is_inexact_array))
             
@@ -334,21 +353,130 @@ def train_model_regulated(
         if verbose:
             print(f"\n── Phase {phase_idx + 1}/{len(steps_strategy)} "
                   f"({steps} steps, t ∈ [{_ts[0]:.2f}, {_ts[-1]:.2f}]) ──")
-
+        loss_list = []
+        loss_traj_list = []
         for step in range(steps):
             yi = _ys
             y0_i = y0
             t0 = time.perf_counter()
-            loss, problem, opt_state = make_step(_ts, yi, y0_i, problem, opt_state, scale, filter_spec)
+            loss, problem, opt_state, loss_traj = make_step(_ts, yi, y0_i, problem, opt_state, scale, filter_spec)
             elapsed = time.perf_counter() - t0
 
             if verbose and ((step % print_every == 0) or step == steps - 1):
                 print(f"  Step {step:>5d} | Loss {float(loss):.6f} | "
                       f"Time {elapsed:.3f}s")
+            loss_list.append(float(loss))
+            loss_traj_list = [loss_traj] 
 
-    return problem
+    return problem, loss_list, loss_traj_list
 
 
+def train_model_start(
+    problem: eqx.Module,
+    data: Array,
+    y0: Array,
+    ts_train: Array,
+    *,
+    steps_strategy: tuple[int, ...] = (500, 500),
+    length_strategy: tuple[float, ...] = (0.5, 1.0),
+    start_lr: float = 1e-3,
+    grad_clip: float = 1.0,
+    print_every: int = 100,
+    scale: Array = None,
+    filter_spec = None,
+    fail_loss= 1e3,
+    lambda_L2: float = 0, 
+    verbose: bool = True,
+) -> eqx.Module:
+    # important to note: this works if filterspec is fitlering 
+    # for NDE Parameters only, if not the weight decay is performed for all trainable parameters
+    # if you want to change that add another parameter and filter with mask in adamw
+    
+    _, length_size, _ = data.shape
+    
+    optim = optax.chain(
+        optax.clip_by_global_norm(grad_clip),
+        optax.adamw(start_lr, weight_decay = lambda_L2), # was noch?
+    )
+    
+    # ---- Loss and gradient functions ---------------------------------
+    @eqx.filter_value_and_grad
+    def grad_loss(model, ti: Array, yi: Array, y0_i: Array, scale: Array,) -> Array:
+        """MSE loss over a mini-batch of trajectories."""
+        if scale is None:
+            scale = 1.0 
+        y_pred, ok = jax.vmap(model, in_axes=(None, 0))(ti, y0_i)
+        loss_ = jnp.mean(((yi-y_pred) / scale) ** 2, axis=(1,2))
+        loss_ = jnp.where(ok & jnp.isfinite(loss_), loss_, fail_loss)
+        return jnp.mean(loss_)
+    
+    @eqx.filter_value_and_grad(has_aux = True)
+    def grad_loss_fixed(diff_model,static_model, ti: Array, yi: Array, y0_i: Array, scale: Array,) -> Array:
+        """MSE loss over a mini-batch of trajectories."""
+        model = eqx.combine(diff_model, static_model)
+        y_pred, ok = jax.vmap(model, in_axes=(None, 0))(ti, y0_i)
+        loss_ = jnp.mean(((yi-y_pred) / scale) ** 2, axis=(1,2))
+        loss_ = jnp.where(ok & jnp.isfinite(loss_), loss_, fail_loss)
+        return jnp.mean(loss_), loss_
+
+
+    @eqx.filter_jit
+    def make_step(
+        ti: Array,
+        yi: Array,
+        y0_i: Array,
+        model,
+        opt_state,
+        scale: Array = None,
+        filter_spec = None
+    ):
+    
+        if filter_spec is None:
+            loss, grads = grad_loss(model, ti, yi, y0_i, scale)
+        else:
+            diff_model, static_model = eqx.partition(model, filter_spec)
+            (loss, loss_trajectory), grads = grad_loss_fixed(diff_model,static_model, ti, yi, y0_i, scale)
+            parameters = eqx.filter(diff_model, eqx.is_inexact_array)
+        updates, new_opt_state = optim.update(grads, opt_state, parameters)
+        new_model = eqx.apply_updates(model, updates)
+        return loss, new_model, new_opt_state, loss_trajectory
+
+    # ---- Phase loop -----------------------------------------------------
+    for phase_idx, (steps, length) in enumerate(
+        zip(steps_strategy, length_strategy, strict=True)
+    ): 
+         
+        if filter_spec is None:
+            opt_state = optim.init(eqx.filter(problem, eqx.is_inexact_array))
+            
+        else:
+            diff_model, static_model = eqx.partition(problem, filter_spec)
+            opt_state = optim.init(eqx.filter(diff_model, eqx.is_inexact_array))
+        
+        n_pts = int(length_size * length)
+        _ts = ts_train[:n_pts]
+        _ys = data[:, :n_pts, :]
+
+        if verbose:
+            print(f"\n── Phase {phase_idx + 1}/{len(steps_strategy)} "
+                  f"({steps} steps, t ∈ [{_ts[0]:.2f}, {_ts[-1]:.2f}]) ──")
+        loss_list = []
+        loss_traj_list = []
+        for step in range(steps):
+            yi = _ys
+            y0_i = y0
+            t0 = time.perf_counter()
+            loss, problem, opt_state, loss_traj = make_step(_ts, yi, y0_i, problem, opt_state, scale, filter_spec)
+            elapsed = time.perf_counter() - t0
+
+            if verbose and ((step % print_every == 0) or step == steps - 1):
+                print(f"  Step {step:>5d} | Loss {float(loss):.6f} | "
+                      f"Time {elapsed:.3f}s")
+            loss_list.append(float(loss))
+            loss_traj_list.append(loss_traj) 
+
+
+    return problem, loss_list, loss_traj_list
 
 
 

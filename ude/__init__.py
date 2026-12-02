@@ -37,7 +37,7 @@ Example
 >>> trained = train_model(model, data, y0, ts_train, loader_key=key)
 """
 import pandas as pd
-from ude.models import NDE, UDE, ODE_LV_core, UDE_Community
+from ude.models import NDE, UDE, UDE_Coculture
 from ude.solver import OdeProblem
 from ude.training import *
 from ude.data import *
